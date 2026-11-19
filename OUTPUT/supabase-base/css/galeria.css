@@ -582,6 +582,12 @@ img { max-width: 100%; }
 .btn-agregar { flex: 1; padding: 0.6rem 0.8rem; border-radius: 999px; }
 .btn-agregar:disabled { background: var(--surface-2); color: var(--muted); border-color: var(--border); box-shadow: none; }
 .btn-agregar.is-ok { background: var(--success); box-shadow: 0 6px 18px rgba(18, 160, 106, 0.35); }
+/* Aviso encima de "Finalizar compra" (falta sesión, faltan datos de envío...) */
+.aviso-pago { margin: 0 0 0.75rem; padding: 0.7rem 0.9rem; border-radius: 12px;
+              background: var(--danger-soft); color: var(--text); font-size: 0.9rem; line-height: 1.4; }
+.aviso-pago a { color: var(--primary); font-weight: 600; }
+
+.btn-agregar.is-error { background: var(--danger); box-shadow: 0 6px 18px rgba(229, 72, 77, 0.35); }
 
 /* Tarjetas esqueleto (cargando) */
 .esqueleto { pointer-events: none; }

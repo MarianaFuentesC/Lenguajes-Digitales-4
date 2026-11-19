@@ -22,7 +22,7 @@
 const ENVIO_GRATIS_DESDE = 200000;   // compras desde este valor no pagan envío
 const COSTO_ENVIO = 12000;
 
-let productos = [];                  // se llena en iniciar()
+let productos = [];                  // se llena en cargarProductos()
 
 // Lo que el usuario eligió en la barra de filtros
 const filtros = {
@@ -32,17 +32,25 @@ const filtros = {
   orden: 'relevancia',
 };
 
-// carrito: objeto { idProducto: cantidad }, ej: { 1: 2, 7: 1 }
-// Se guarda en localStorage para que sobreviva al recargar la página
-// (ver leerGuardado() y guardar() más abajo).
-const carrito = leerGuardado('carrito', {});
+// carrito: objeto { producto_id: cantidad }, ej: { 1: 2, 7: 1 }
+// Ya NO se guarda en localStorage: al recargar se lee desde Supabase
+// (tablas pedidos + detalles_pedidos) en cargarCarritoDesdeBD().
+const carrito = {};
 
 // favoritos: un Set (conjunto) de ids. Un Set no permite repetidos,
 // perfecto para "está o no está". Se guarda como array.
 const favoritos = new Set(leerGuardado('favoritos', []));
 
 // Cantidad elegida en cada tarjeta ANTES de agregar al carrito
-const cantidades = {};
+const cantidadesSeleccionadas = {};
+
+// --- Carrito en Supabase ---
+// id del pedido de este cliente que está en estado 'carrito' (tabla pedidos)
+let pedidoId = null;
+
+// { producto_id: id de la fila en detalles_pedidos }
+// Sirve para hacer update/delete de una línea sin volver a buscarla.
+const detalleIds = {};
 
 
 // ---------- 2. DATOS ----------
@@ -56,6 +64,102 @@ const cantidades = {};
 async function obtenerProductos() {
   await new Promise(resolver => setTimeout(resolver, 700));   // espera falsa de 0,7 s
   return productosDemo;
+}
+
+// ----- Carrito en Supabase (tablas pedidos y detalles_pedidos) -----
+
+// Usuario con sesión iniciada, o null si nadie ha entrado.
+async function obtenerUsuario() {
+  const { data, error } = await db.auth.getUser();
+  if (error) return null;          // sin sesión, getUser() devuelve un error
+  return data.user ?? null;
+}
+
+// Busca el pedido de este cliente que sigue en estado 'carrito'.
+// Devuelve su id, o null si no tiene ninguno (o si hubo error).
+// .maybeSingle() devuelve null cuando no hay filas (.single() daría error).
+async function buscarCarrito(usuario) {
+  const { data, error } = await db
+    .from('pedidos')
+    .select('id')
+    .eq('cliente_id', usuario.id)
+    .eq('estado', 'carrito')
+    .maybeSingle();
+
+  if (error) {
+    console.error('Error al buscar el carrito:', error);
+    return null;
+  }
+  return data ? data.id : null;
+}
+
+// Devuelve el id del carrito abierto; si no existe, lo crea.
+async function obtenerOCrearCarrito(usuario) {
+  if (pedidoId) return pedidoId;                 // ya lo conocemos
+
+  pedidoId = await buscarCarrito(usuario);
+  if (pedidoId) return pedidoId;                 // ya existía en la base de datos
+
+  // No existe: lo creamos. Solo enviamos cliente_id
+  // (el permiso de insert es solo para esa columna; estado = 'carrito' lo pone el default).
+  const { data, error } = await db
+    .from('pedidos')
+    .insert({ cliente_id: usuario.id })
+    .select('id')
+    .single();
+
+  if (error) {
+    // 23505 = unique_violation: el índice pedidos_un_carrito_por_cliente
+    // dice que ya hay un carrito abierto (doble clic u otra pestaña).
+    if (error.code === '23505') {
+      pedidoId = await buscarCarrito(usuario);
+      return pedidoId;
+    }
+    console.error('Error al crear el carrito:', error);
+    return null;
+  }
+
+  pedidoId = data.id;
+  return pedidoId;
+}
+
+// Olvida el carrito en memoria (ej. al cerrar sesión o tras confirmar el pedido).
+function vaciarCarritoLocal() {
+  for (const id of Object.keys(carrito)) delete carrito[id];
+  for (const id of Object.keys(detalleIds)) delete detalleIds[id];
+  pedidoId = null;
+  actualizarCarrito();
+}
+
+// Al abrir/recargar la página: trae el carrito abierto del cliente desde Supabase.
+async function cargarCarritoDesdeBD() {
+  await productosListos;           // sin productos no podemos pintar el carrito
+  vaciarCarritoLocal();
+
+  const usuario = await obtenerUsuario();
+  if (!usuario) return;            // sin sesión no hay carrito guardado
+
+  // UNA sola consulta: el pedido y, anidados, sus detalles.
+  // Funciona porque detalles_pedidos.pedido_id es llave foránea a pedidos.id
+  const { data: pedido, error } = await db
+    .from('pedidos')
+    .select('id, detalles_pedidos(id, producto_id, cantidad)')
+    .eq('cliente_id', usuario.id)
+    .eq('estado', 'carrito')
+    .maybeSingle();
+
+  if (error) {
+    console.error('Error al cargar el carrito:', error);
+    return;
+  }
+  if (!pedido) return;             // este cliente aún no tiene carrito abierto
+
+  pedidoId = pedido.id;
+  for (const detalle of pedido.detalles_pedidos) {
+    carrito[detalle.producto_id] = detalle.cantidad;
+    detalleIds[detalle.producto_id] = detalle.id;
+  }
+  actualizarCarrito();
 }
 
 
@@ -73,8 +177,8 @@ function leerGuardado(clave, valorPorDefecto) {
   }
 }
 
+// Solo los favoritos siguen en localStorage (el carrito vive en Supabase)
 function guardar() {
-  localStorage.setItem('carrito', JSON.stringify(carrito));
   localStorage.setItem('favoritos', JSON.stringify([...favoritos]));
 }
 
@@ -215,7 +319,7 @@ function botonFavoritoHTML(p) {
 // Selector − cantidad + y botón Agregar (se usa en la tarjeta y en la vista rápida)
 function comprarHTML(p) {
   const disponible = disponibleParaAgregar(p);
-  cantidades[p.id] = Math.min(cantidades[p.id] || 1, Math.max(disponible, 1));
+  cantidadesSeleccionadas[p.id] = Math.min(cantidadesSeleccionadas[p.id] || 1, Math.max(disponible, 1));
 
   if (disponible === 0) {
     const texto = p.disponible && p.unidades > 0 ? 'Máximo en tu carrito' : 'Agotado';
@@ -225,7 +329,7 @@ function comprarHTML(p) {
   return `
     <div class="qty" role="group" aria-label="Cantidad">
       <button type="button" data-accion="restar" data-id="${p.id}" aria-label="Quitar uno">−</button>
-      <span data-cant="${p.id}">${cantidades[p.id]}</span>
+      <span data-cant="${p.id}">${cantidadesSeleccionadas[p.id]}</span>
       <button type="button" data-accion="sumar" data-id="${p.id}" aria-label="Agregar uno">+</button>
     </div>
     <button type="button" class="btn btn-primary btn-agregar" data-accion="agregar" data-id="${p.id}">
@@ -314,40 +418,104 @@ function alternarFavorito(id) {
 function cambiarCantidad(id, cambio) {
   const p = buscarProducto(id);
   const max = disponibleParaAgregar(p);
-  const nueva = (cantidades[id] || 1) + cambio;
+  const nueva = (cantidadesSeleccionadas[id] || 1) + cambio;
 
   if (nueva > max) {
     mostrarAviso(`Solo puedes agregar ${max} unidad${max === 1 ? '' : 'es'} más`, '⚠️');
     return;
   }
-  cantidades[id] = Math.max(1, nueva);
+  cantidadesSeleccionadas[id] = Math.max(1, nueva);
 
   // El número aparece en la tarjeta Y quizá en la vista rápida: actualizamos todos
-  document.querySelectorAll(`[data-cant="${id}"]`).forEach(el => el.textContent = cantidades[id]);
+  document.querySelectorAll(`[data-cant="${id}"]`).forEach(el => el.textContent = cantidadesSeleccionadas[id]);
 }
 
-function agregarAlCarrito(id) {
+// PASO 2 — Solo DATOS: agrega `cantidad` unidades del producto `id`.
+// Devuelve true si salió bien y false si falló. (La parte visual está en manejarAgregar.)
+async function agregarAlCarrito(id, cantidad) {
+  const usuario = await obtenerUsuario();
+
+  // Sin sesión: modo demostración, solo en memoria (no toca Supabase)
+  if (!usuario) {
+    carrito[id] = (carrito[id] || 0) + cantidad;
+    return true;
+  }
+
+  const idPedido = await obtenerOCrearCarrito(usuario);
+  if (!idPedido) return false;
+
+  const nuevaCantidad = (carrito[id] || 0) + cantidad;
+
+  if (detalleIds[id]) {
+    // Ya está en el carrito: actualizamos la cantidad de esa fila.
+    // .select() devuelve las filas cambiadas: si el RLS bloquea el update
+    // NO hay error, solo data = [] → lo tratamos como fallo.
+    const { data, error } = await db
+      .from('detalles_pedidos')
+      .update({ cantidad: nuevaCantidad })
+      .eq('id', detalleIds[id])
+      .select();
+
+    if (error || data.length === 0) {
+      console.log('No se pudo actualizar la cantidad:', error ?? 'ninguna fila actualizada');
+      return false;
+    }
+  } else {
+    // Producto nuevo en el carrito. SIN precio_unitario:
+    // lo pone el trigger fijar_precio_unitario de la base de datos.
+    const { data, error } = await db
+      .from('detalles_pedidos')
+      .insert({ pedido_id: idPedido, producto_id: Number(id), cantidad })
+      .select('id')
+      .single();
+
+    if (error) {
+      console.log('No se pudo agregar el producto:', error);
+      return false;
+    }
+    detalleIds[id] = data.id;
+  }
+
+  carrito[id] = nuevaCantidad;
+  return true;
+}
+
+// PASO 3 — La parte VISUAL del botón "Agregar" (tarjeta o vista rápida).
+async function manejarAgregar(btn, id) {
   const p = buscarProducto(id);
-  const cantidad = Math.min(cantidades[id] || 1, disponibleParaAgregar(p));
+  const cantidad = Math.min(cantidadesSeleccionadas[id] || 1, disponibleParaAgregar(p));
   if (cantidad <= 0) return;
 
-  carrito[id] = (carrito[id] || 0) + cantidad;
-  cantidades[id] = 1;
-  guardar();
+  btn.disabled = true;                       // evita el doble clic mientras espera
+  let ok = false;
+  try {
+    ok = await agregarAlCarrito(id, cantidad);
+  } catch (excepcion) {
+    // Si algo "explota" (ej. db no existe), sin este try el botón
+    // se quedaría deshabilitado para siempre.
+    console.error('Excepción al agregar al carrito:', excepcion);
+  } finally {
+    btn.disabled = false;                    // finally corre SIEMPRE, haya error o no
+  }
 
-  actualizarTarjeta(id);
-  refrescarVistaSiAbierta(id);
-  pintarCarrito();
-  actualizarContadores(true);
+  // El contador de la tarjeta vuelve a 1
+  cantidadesSeleccionadas[id] = 1;
+  document.querySelectorAll(`[data-cant="${id}"]`).forEach(el => el.textContent = 1);
 
-  // Respuesta visual en el botón recién pintado: "✓ Agregado" por 1,2 s
-  document.querySelectorAll(`[data-accion="agregar"][data-id="${id}"]`).forEach(btn => {
-    btn.classList.add('is-ok');
-    btn.textContent = '✓ Agregado';
-    setTimeout(() => { btn.classList.remove('is-ok'); btn.textContent = 'Agregar'; }, 1200);
-  });
+  // Verde "Agregado" o rojo "Error" durante 1,2 s
+  btn.classList.add(ok ? 'is-ok' : 'is-error');
+  btn.textContent = ok ? '✓ Agregado' : '✕ Error';
+  if (ok) mostrarAviso(`<b>${p.nombre}</b> ×${cantidad} agregado al carrito`, `<img src="${p.image}" alt="">`, true);
+  else    mostrarAviso(`No pudimos agregar <b>${p.nombre}</b>. Intenta de nuevo.`, '⚠️');
 
-  mostrarAviso(`<b>${p.nombre}</b> ×${cantidad} agregado al carrito`, `<img src="${p.image}" alt="">`, true);
+  setTimeout(() => {
+    btn.classList.remove('is-ok', 'is-error');
+    btn.textContent = 'Agregar';
+    // Al final (después del mensaje): repintar carrito, contadores y tarjetas.
+    // Si se llamara antes, la tarjeta se re-dibuja y el mensaje no se vería.
+    actualizarCarrito();
+    refrescarVistaSiAbierta(id);
+  }, 1200);
 }
 
 // Cambiar cantidad DENTRO del carrito (+1, -1) o quitar la línea
@@ -368,13 +536,32 @@ function cambiarEnCarrito(id, cambio) {
   actualizarTarjeta(id);   // el stock disponible de la tarjeta cambió
 }
 
-function quitarDelCarrito(id) {
+// Quita un producto del carrito. Si esa línea ya está en Supabase
+// (detalleIds[id] existe), primero la borra de detalles_pedidos.
+// OJO: NO borramos el pedido aunque quede vacío: el carrito vacío se reutiliza.
+async function quitarDelCarrito(id) {
   const p = buscarProducto(id);
+
+  if (detalleIds[id]) {
+    // .select() hace que Supabase devuelva las filas borradas.
+    // Si el RLS no deja borrar, NO hay error: solo data = [] (0 filas).
+    const { data, error } = await db
+      .from('detalles_pedidos')
+      .delete()
+      .eq('id', detalleIds[id])
+      .select();
+
+    if (error || data.length === 0) {
+      console.error('No se pudo quitar el producto del carrito:', error ?? 'ninguna fila borrada');
+      mostrarAviso(`No pudimos quitar <b>${p.nombre}</b>. Intenta de nuevo.`, '⚠️');
+      return;                          // el carrito local queda igual
+    }
+    delete detalleIds[id];
+  }
+
+  // Con o sin sesión: lo quitamos del carrito local
   delete carrito[id];
-  guardar();
-  pintarCarrito();
-  actualizarContadores();
-  actualizarTarjeta(id);
+  actualizarCarrito();
   mostrarAviso(`Quitaste <b>${p.nombre}</b> del carrito`, '🗑️');
 }
 
@@ -475,7 +662,30 @@ function pintarCarrito() {
     <div class="fila"><span>Envío</span><span>${t.envio ? formatoPrecio(t.envio) : 'Gratis'}</span></div>
     <div class="fila total"><span>Total</span><span>${formatoPrecio(t.total)}</span></div>
     <button type="button" class="btn btn-primary btn-block btn-lg" data-accion="pagar">Finalizar compra →</button>
-    <p class="nota">Compra simulada · aún no se cobra nada</p>`;
+    <p class="nota">Se envía a la dirección de tu perfil · aún no se cobra nada</p>`;
+}
+
+// Mensaje fijo encima del botón "Finalizar compra" (no desaparece solo,
+// como los toasts, para que alcancen a hacer clic en el enlace).
+function avisoPago(html) {
+  const btn = document.querySelector('[data-accion="pagar"]');
+  if (!btn) return;
+  let caja = document.querySelector('.aviso-pago');
+  if (!caja) {
+    caja = document.createElement('p');
+    caja.className = 'aviso-pago';
+    btn.before(caja);
+  }
+  caja.innerHTML = html;
+}
+
+// Refresca todo lo que depende del carrito: localStorage, panel,
+// contadores del header y tarjetas (el stock disponible cambia).
+function actualizarCarrito() {
+  guardar();
+  pintarCarrito();
+  actualizarContadores();
+  if (productos.length) pintarGaleria(false);
 }
 
 function abrirCarrito() {
@@ -492,26 +702,86 @@ function cerrarCarrito() {
   document.body.classList.remove('sin-scroll');
 }
 
-// Compra SIMULADA: descontamos el stock en memoria y vaciamos el carrito.
-// (Al recargar, el stock vuelve a ser el de productos-demo.js.
-//  Con Supabase, aquí iría un insert en una tabla de pedidos.)
-function finalizarCompra() {
-  const { total } = calcularTotales();
+// Compra REAL: llama a la función confirmar_pedido de Supabase (RPC).
+// Esa función (en la base de datos) revisa el stock, lo descuenta, fija el
+// precio final y cambia el estado del pedido de 'carrito' a 'confirmado'.
+// Sin formulario al pagar: la dirección y el teléfono se toman del perfil
+// del cliente (clientes_practca), que se llenó al registrarse en cliente.html.
+async function finalizarCompra() {
+  const usuario = await obtenerUsuario();
+  if (!usuario) {
+    avisoPago('🔒 Para comprar necesitas una cuenta. <a href="cliente.html">Regístrate o inicia sesión</a> y vuelve aquí.');
+    return;
+  }
+
+  // Datos de envío guardados en el perfil
+  const { data: perfil, error: errorPerfil } = await db
+    .from('clientes_practca')
+    .select('telefono, direccion')
+    .eq('id', usuario.id)
+    .maybeSingle();
+
+  if (errorPerfil) {
+    console.error('Error al leer los datos de envío:', errorPerfil);
+    avisoPago('⚠️ No pudimos leer tus datos de envío. Intenta de nuevo.');
+    return;
+  }
+  if (!perfil) {
+    // Sesión válida pero sin fila en clientes_practca (ej. una cuenta admin)
+    avisoPago('🛡️ Las cuentas de administrador no pueden comprar. <a href="cliente.html">Entra con una cuenta de cliente</a>.');
+    return;
+  }
+  if (!perfil.telefono?.trim() || !perfil.direccion?.trim()) {
+    // Clientes que se registraron antes de que se pidieran estos datos
+    avisoPago('📦 Falta tu dirección o teléfono. <a href="cliente.html">Complétalos en Mi cuenta → Editar perfil</a> y vuelve a pagar.');
+    return;
+  }
+
+  if (!pedidoId) {
+    avisoPago('⚠️ Tu carrito no está guardado todavía. Agrega un producto de nuevo.');
+    return;
+  }
+
+  const btn = document.querySelector('[data-accion="pagar"]');
+  btn.disabled = true;                       // evita pagar dos veces
+  btn.textContent = 'Procesando…';
+
+  // .rpc('nombre', { parámetros }) ejecuta una función SQL.
+  // Los nombres de los parámetros deben ser EXACTOS a los de la función.
+  const { data: pedido, error } = await db.rpc('confirmar_pedido', {
+    p_pedido_id: pedidoId,
+    p_envio: true,
+    p_direccion: perfil.direccion,
+    p_telefono: perfil.telefono,
+    p_observacion: null,
+  });
+
+  if (error) {
+    // error.message trae el texto del "raise exception" de la función SQL
+    console.error('Error al confirmar el pedido:', error);
+    avisoPago(`⚠️ No se pudo confirmar: ${error.message}`);
+    btn.disabled = false;
+    btn.textContent = 'Finalizar compra →';
+    return;
+  }
+
+  const { total } = calcularTotales();   // con envío incluido
+
+  // El stock real ya bajó en Supabase; lo reflejamos en la galería
   for (const [id, cant] of Object.entries(carrito)) {
     const p = buscarProducto(Number(id));
     if (p) p.unidades -= cant;
-    delete carrito[id];
   }
-  guardar();
-  actualizarContadores();
-  pintarGaleria(false);
-  pintarCarrito();
+
+  // Ese pedido ya no es un carrito: el próximo "Agregar" crea uno nuevo
+  vaciarCarritoLocal();
 
   document.getElementById('lista-carrito').innerHTML = `
     <div class="carrito-vacio exito">
       <span>🎉</span>
       <h3>¡Gracias por tu compra!</h3>
-      <p>Tu pedido por <b>${formatoPrecio(total)}</b> fue recibido (simulación).</p>
+      <p>Pedido <b>#${pedido.id}</b> por <b>${formatoPrecio(total)}</b> confirmado.</p>
+      <p>Lo enviaremos a <b>${perfil.direccion}</b>.</p>
       <button type="button" class="btn btn-primary" data-accion="cerrar-carrito">Seguir comprando</button>
     </div>`;
 }
@@ -602,7 +872,7 @@ document.addEventListener('click', (evento) => {
     case 'favorito':        alternarFavorito(id); break;
     case 'sumar':           cambiarCantidad(id, +1); break;
     case 'restar':          cambiarCantidad(id, -1); break;
-    case 'agregar':         agregarAlCarrito(id); break;
+    case 'agregar':         manejarAgregar(el, id); break;
 
     case 'abrir-carrito':
       if (document.getElementById('vista-rapida').open) document.getElementById('vista-rapida').close();
@@ -665,7 +935,9 @@ document.addEventListener('keydown', (evento) => {
 
 // ---------- 12. INICIO ----------
 
-async function iniciar() {
+// Es async: devuelve una promesa que se resuelve cuando termina,
+// TANTO si cargó bien como si hubo error (el catch hace return, no lanza).
+async function cargarProductos() {
   pintarEsqueletos();
   actualizarContadores();
 
@@ -678,9 +950,6 @@ async function iniciar() {
     return;
   }
 
-  // Si el carrito guardado tiene productos que ya no existen, los quitamos
-  for (const id of Object.keys(carrito)) if (!buscarProducto(Number(id))) delete carrito[id];
-
   pintarCollage();
   pintarCategorias();
   pintarGaleria();
@@ -688,4 +957,6 @@ async function iniciar() {
   actualizarContadores();
 }
 
-iniciar();
+// Arranque: primero los productos; el carrito espera a que estén listos.
+const productosListos = cargarProductos();
+cargarCarritoDesdeBD();

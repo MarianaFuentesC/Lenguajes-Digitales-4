@@ -31,3 +31,15 @@ armado el registro con `db.auth.signUp()` + insert del perfil en `clientes_pract
 mismo `id` de Auth, el inicio de sesión con `db.auth.signInWithPassword()`, los estilos modernos de
 la página (`css/client.css`) y el botón de modo claro/oscuro (`js/theme.js`). El nombre de la tabla
 en el código tiene que coincidir letra por letra con el de Supabase (`clientes_practca`).
+
+## 2026-11-19
+
+**El carrito de la galería ya vive en Supabase** (`supabase-base/galeria.html`). Agregar y quitar
+productos escribe en `detalles_pedidos`, el carrito sobrevive a la recarga (un solo select anidado
+`pedidos` + `detalles_pedidos`) y "Finalizar compra" llama a la función `confirmar_pedido` con
+`db.rpc()`, usando la dirección y el teléfono que el cliente da al registrarse.
+Lo que más me costó: no me dejaba agregar al carrito y el código estaba bien — **estaba en una
+cuenta de admin**. `pedidos.cliente_id` es llave foránea a `clientes_practca`, así que un admin no
+puede tener pedidos. Aprendí que las políticas RLS dicen *quién puede* hacer algo, pero la llave
+foránea decide *si el dato tiene sentido*. También que un `update`/`delete` bloqueado por RLS no da
+error: devuelve 0 filas, por eso se pide `.select()` y se revisa `data.length`.

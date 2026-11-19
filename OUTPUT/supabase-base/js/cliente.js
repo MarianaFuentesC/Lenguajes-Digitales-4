@@ -1,4 +1,4 @@
-async function registrarCliente(nombre, correo, contrasena) {
+async function registrarCliente(nombre, correo, contrasena, telefono, direccion) {
 
   // db.auth.signUp() NO toca ninguna tabla tuya todavía — habla directo con
   // el sistema de autenticación interno de Supabase (algo así como una
@@ -36,7 +36,9 @@ async function registrarCliente(nombre, correo, contrasena) {
   // con el que Auth le acaba de asignar al usuario.
   const { data: cliente, error: errorCliente } = await db
     .from('clientes_practca')
-    .insert([{ id: data.user.id, nombre, correo, rol: 'cliente' }])
+    // telefono y direccion se guardan aquí para que la galería los use
+    // al pagar, sin volver a pedirlos en cada compra.
+    .insert([{ id: data.user.id, nombre, correo, telefono, direccion, rol: 'cliente' }])
     .select();
 
   if (errorCliente) {
@@ -70,13 +72,15 @@ document.getElementById('form-registro').addEventListener('submit', async (event
   const cliente = await registrarCliente(
     document.getElementById('registro-nombre').value.trim(),
     document.getElementById('registro-correo').value.trim(),
-    document.getElementById('registro-password').value
+    document.getElementById('registro-password').value,
+    document.getElementById('registro-telefono').value.trim(),
+    document.getElementById('registro-direccion').value.trim()
   );
 
   if (cliente) {
     document.getElementById('estado-sesion').textContent =
       'Cuenta creada. Ahora inicia sesión con ese correo y contraseña.';
-    form.reset(); // vacía los 3 campos del formulario, para la próxima persona
+    form.reset(); // vacía todos los campos del formulario, para la próxima persona
   } else {
     document.getElementById('estado-sesion').textContent =
       'No se pudo crear la cuenta. Revisa la consola.';
